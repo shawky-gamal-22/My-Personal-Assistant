@@ -27,26 +27,6 @@ class AgentTwin:
             checkpointer=self.memory,
         )
 
-    def create_session(self, user_id: str) -> str:
-        """Creates a new session for a given user_id and returns the thread_id."""
-        session_id = uuid.uuid4().hex[:8]
-        return f"user_{user_id}_session_{session_id}"
-
-    async def list_user_sessions(self, user_id: str) -> list[str]:
-        """Lists all session thread_ids for a given user_id."""
-        async with self.conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table' AND name='checkpoints'"
-        ) as cursor:
-            if not await cursor.fetchone():
-                return []
-
-        async with self.conn.execute(
-            "SELECT DISTINCT thread_id FROM checkpoints WHERE thread_id LIKE ?",
-            (f"user_{user_id}_%",),
-        ) as cursor:
-            rows = await cursor.fetchall()
-            return [row[0] for row in rows]
-
     async def stream_ask(
         self, question: str, thread_id: str
     ) -> AsyncGenerator[str, None]:
@@ -79,23 +59,8 @@ class AgentTwin:
 
         yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
-    async def get_chat_history(self, thread_id: str) -> list[dict]:
-        config = {"configurable": {"thread_id": thread_id}}
-        state = await self.agent.aget_state(config)
-
-        if not state or not state.values or "messages" not in state.values:
-            return []
-
-        history = []
-        for msg in state.values["messages"]:
-            if msg.type in ("human", "ai") and msg.content:
-                history.append(
-                    {
-                        "role": "User" if msg.type == "human" else "Agent Twin",
-                        "content": msg.content,
-                    }
-                )
-        return history
+    async def delete_checkpoints(self, thread_id: str) -> bool:
+        return await self.delete_session(thread_id)
 
     async def delete_session(self, thread_id: str) -> bool:
         async with self.conn.execute(
@@ -145,7 +110,7 @@ class AgentTwin:
         await self.agent.aupdate_state(config, {"messages": delete_ops + [summary_msg]})
 
 
-if __name__ == "__main__":
+# if __name__ == "__main__":
     # agent_twin = AgentTwin()
     # question = "Hi how are you?"
     # flag = True
@@ -164,11 +129,11 @@ if __name__ == "__main__":
     # print("Agent State:")
     # print(state)
 
-    agent_twin = AgentTwin()
-    # Delete a session by thread_id
-    thread_id_to_delete = "124"
-    deleted = agent_twin.delete_session(thread_id_to_delete)
-    if deleted:
-        print(f"Session with thread_id '{thread_id_to_delete}' deleted successfully.")
-    else:
-        print(f"No session found with thread_id '{thread_id_to_delete}'.")
+    # agent_twin = AgentTwin()
+    # # Delete a session by thread_id
+    # thread_id_to_delete = "124"
+    # deleted = agent_twin.delete_session(thread_id_to_delete)
+    # if deleted:
+    #     print(f"Session with thread_id '{thread_id_to_delete}' deleted successfully.")
+    # else:
+    #     print(f"No session found with thread_id '{thread_id_to_delete}'.")

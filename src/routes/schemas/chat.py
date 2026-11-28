@@ -2,28 +2,32 @@ from pydantic import BaseModel
 
 
 class ChatRequest(BaseModel):
+    user_id: str
     question: str
+    conversation_id: str | None = None
+    message_id: str | None = None
+
+
+class ConversationSummary(BaseModel):
+    id: str
+    title: str
     thread_id: str
+    created_at: str
+    updated_at: str
 
 
-class CreateSessionRequest(BaseModel):
+class UserConversationsResponse(BaseModel):
     user_id: str
-
-
-class SessionResponse(BaseModel):
-    thread_id: str
-
-
-class UserSessionsResponse(BaseModel):
-    user_id: str
-    sessions: list[str]
+    conversations: list[ConversationSummary]
 
 
 class MessageItem(BaseModel):
+    id: str
     role: str
     content: str
+    created_at: str
 
 
-class ChatHistoryResponse(BaseModel):
-    thread_id: str
+class ConversationHistoryResponse(BaseModel):
+    conversation: ConversationSummary
     messages: list[MessageItem]

@@ -1,27 +1,44 @@
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
 import aiosqlite
+from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from config.settings import get_settings
+from database.connection import AppDatabase
+from database.repositories import ConversationRepository, MessageRepository
 from mydigitaltwin.agent_twin import AgentTwin
 from routes import api_router
-from config.settings import get_settings
+from services.chat_service import ChatService
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Initialize the database connection
     settings = get_settings()
-    db_path = settings.DATABASE_PATH
-    conn = await aiosqlite.connect(db_path)
-    app.state.agent_twin = AgentTwin(conn=conn)
+
+    app_db = AppDatabase()
+    await app_db.connect()
+
+    lg_conn = await aiosqlite.connect(settings.DATABASE_PATH)
+    await lg_conn.execute("PRAGMA journal_mode=WAL;")
+    await lg_conn.execute("PRAGMA busy_timeout=5000;")
+
+    conv_repo = ConversationRepository(app_db.conn)
+    msg_repo = MessageRepository(app_db.conn)
+    agent_twin = AgentTwin(conn=lg_conn)
+
+    app.state.chat_service = ChatService(
+        conv_repo=conv_repo,
+        msg_repo=msg_repo,
+        agent_twin=agent_twin,
+    )
 
     yield
 
-    # Close the database connection
-    await conn.close()
+    await lg_conn.close()
+    await app_db.close()
 
 
 app = FastAPI(title="MyDigitalTwin API", lifespan=lifespan)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],

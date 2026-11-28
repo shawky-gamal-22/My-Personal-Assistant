@@ -1,6 +1,6 @@
 from fastapi import Request
-from mydigitaltwin.agent_twin import AgentTwin
+from services.chat_service import ChatService
 
 
-def get_agent_twin(request: Request) -> AgentTwin:
-    return request.app.state.agent_twin
+def get_chat_service(request: Request) -> ChatService:
+    return request.app.state.chat_service

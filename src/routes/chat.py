@@ -1,8 +1,8 @@
 from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse
-from routes.dependencies import get_agent_twin
-from mydigitaltwin.agent_twin import AgentTwin
-from routes.schemas.chat import ChatRequest
+from .dependencies import get_chat_service
+from .schemas.chat import ChatRequest
+from services.chat_service import ChatService
 
 router = APIRouter(prefix="/chat", tags=["Chat"])
 
@@ -10,10 +10,15 @@ router = APIRouter(prefix="/chat", tags=["Chat"])
 @router.post("/stream")
 async def chat_stream(
     req: ChatRequest,
-    agent_twin: AgentTwin = Depends(get_agent_twin),
+    chat_service: ChatService = Depends(get_chat_service),
 ):
     return StreamingResponse(
-        agent_twin.stream_ask(req.question, req.thread_id),
+        chat_service.send_message_stream(
+            user_id=req.user_id,
+            question=req.question,
+            conversation_id=req.conversation_id,
+            message_id=req.message_id,
+        ),
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
