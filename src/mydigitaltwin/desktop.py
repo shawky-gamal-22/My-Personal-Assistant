@@ -16,6 +16,8 @@ import uuid
 
 import uvicorn
 
+from mydigitaltwin.markdown_renderer import MarkdownTextRenderer
+
 
 USER_ID = "desktop"
 
@@ -121,80 +123,6 @@ def parse_sse_line(raw_line: bytes) -> dict | None:
     if not payload:
         return None
     return json.loads(payload)
-
-
-def _insert_inline_markdown(widget: tk.Text, text: str, base_tag: str) -> None:
-    """Insert a single line with inline code, bold, and italic styling."""
-    pattern = re.compile(r"(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)")
-    pos = 0
-    for match in pattern.finditer(text):
-        if match.start() > pos:
-            widget.insert(tk.END, text[pos : match.start()], base_tag)
-        token = match.group(0)
-        if token.startswith("`") and token.endswith("`"):
-            widget.insert(tk.END, token[1:-1], (base_tag, "code_inline"))
-        elif token.startswith("**") and token.endswith("**"):
-            widget.insert(tk.END, token[2:-2], (base_tag, "md_bold"))
-        elif token.startswith("*") and token.endswith("*"):
-            widget.insert(tk.END, token[1:-1], (base_tag, "md_italic"))
-        pos = match.end()
-    if pos < len(text):
-        widget.insert(tk.END, text[pos:], base_tag)
-
-
-def render_markdown_into_text(
-    widget: tk.Text, content: str, base_tag: str = "agent_text"
-) -> None:
-    """Render common Markdown constructs cleanly inside a Tkinter Text widget."""
-    lines = (content or "").rstrip().splitlines()
-    if not lines:
-        return
-
-    in_code_block = False
-    code_lines: list[str] = []
-
-    def flush_code_block() -> None:
-        if not code_lines:
-            return
-        block_text = "\n".join(code_lines) + "\n"
-        widget.insert(tk.END, block_text, "code_block")
-        code_lines.clear()
-
-    for idx, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith("```"):
-            if in_code_block:
-                flush_code_block()
-                in_code_block = False
-            else:
-                in_code_block = True
-            continue
-
-        if in_code_block:
-            code_lines.append(line)
-            continue
-
-        if line.startswith("### "):
-            widget.insert(tk.END, line[4:], (base_tag, "md_h3"))
-        elif line.startswith("## "):
-            widget.insert(tk.END, line[3:], (base_tag, "md_h2"))
-        elif line.startswith("# "):
-            widget.insert(tk.END, line[2:], (base_tag, "md_h1"))
-        elif re.match(r"^\s*[-*]\s+", line):
-            indent = len(line) - len(line.lstrip())
-            prefix = "  " * (indent // 2) + "•  "
-            body = re.sub(r"^\s*[-*]\s+", "", line)
-            widget.insert(tk.END, prefix, (base_tag, "md_bullet"))
-            _insert_inline_markdown(widget, body, base_tag)
-        else:
-            _insert_inline_markdown(widget, line, base_tag)
-
-        if idx < len(lines) - 1:
-            widget.insert(tk.END, "\n", base_tag)
-
-    if in_code_block:
-        flush_code_block()
-    widget.insert(tk.END, "\n", base_tag)
 
 
 class ApiClient:
@@ -412,7 +340,12 @@ class DesktopApp:
         self.busy = False
         self.showing_welcome = False
         self.has_streamed_tokens = False
+        self.streamed_chunks: list[str] = []
         self._history_request_seq = 0
+        self._sending_new_conversation = False
+        self._pending_title_conv_id: str | None = None
+        self._pending_provisional_title: str | None = None
+        self._title_poll_after_ids: list[str] = []
         self._search_var = tk.StringVar()
         self._search_has_focus = False
         self._input_has_placeholder = True
@@ -824,7 +757,7 @@ class DesktopApp:
             font=("Segoe UI", 11),
             lmargin1=18,
             lmargin2=18,
-            rmargin=90,
+            rmargin=36,
             spacing1=5,
             spacing3=12,
         )
@@ -843,33 +776,11 @@ class DesktopApp:
             font=("Segoe UI", 10),
             lmargin1=18,
             lmargin2=18,
-            rmargin=90,
+            rmargin=36,
             spacing1=8,
             spacing3=12,
         )
-        self.conversation.tag_configure("md_bold", font=("Segoe UI Semibold", 11))
-        self.conversation.tag_configure("md_italic", font=("Segoe UI Italic", 11))
-        self.conversation.tag_configure("md_h1", font=("Segoe UI Semibold", 15), spacing1=10)
-        self.conversation.tag_configure("md_h2", font=("Segoe UI Semibold", 13), spacing1=8)
-        self.conversation.tag_configure("md_h3", font=("Segoe UI Semibold", 12), spacing1=6)
-        self.conversation.tag_configure("md_bullet", foreground=ACCENT)
-        self.conversation.tag_configure(
-            "code_inline",
-            font=("Consolas", 10),
-            background=CODE_BG,
-            foreground="#d2cbff",
-        )
-        self.conversation.tag_configure(
-            "code_block",
-            font=("Consolas", 10),
-            background=CODE_BG,
-            foreground="#d8dee9",
-            lmargin1=28,
-            lmargin2=28,
-            rmargin=90,
-            spacing1=6,
-            spacing3=6,
-        )
+        self.md_renderer = MarkdownTextRenderer(self.conversation)
         self.conversation.tag_configure(
             "welcome",
             foreground=TEXT,
@@ -994,11 +905,13 @@ class DesktopApp:
 
     def _update_header(self) -> None:
         if self.conversation_id:
-            self.header_title.configure(text=truncate_text(self.conversation_title, 70))
             active_conv = next(
                 (c for c in self.conversations if c["id"] == self.conversation_id),
                 None,
             )
+            if active_conv and active_conv.get("title"):
+                self.conversation_title = active_conv["title"]
+            self.header_title.configure(text=truncate_text(self.conversation_title, 70))
             updated = (
                 format_relative_time(active_conv.get("updated_at"))
                 if active_conv
@@ -1022,6 +935,9 @@ class DesktopApp:
     def _start_new_conversation(self) -> None:
         if self.busy:
             return
+        self._pending_title_conv_id = None
+        self._pending_provisional_title = None
+        self._cancel_title_polls()
         self.conversation_id = None
         self.conversation_title = "New conversation"
         self._update_header()
@@ -1107,6 +1023,7 @@ class DesktopApp:
         self.quick_prompts.pack_forget()
 
     def _set_text(self, value: str) -> None:
+        self.md_renderer.clear_tracked_widgets()
         self.conversation.configure(state="normal")
         self.conversation.delete("1.0", tk.END)
         if value:
@@ -1132,7 +1049,7 @@ class DesktopApp:
         else:
             header = f"Agent Twin  ·  {time_str}\n" if time_str else "Agent Twin\n"
             self.conversation.insert(tk.END, header, "agent_label")
-            render_markdown_into_text(self.conversation, content, "agent_text")
+            self.md_renderer.render(content, "agent_text")
 
         self.conversation.configure(state="disabled")
         self.showing_welcome = False
@@ -1192,7 +1109,9 @@ class DesktopApp:
 
         self.busy = True
         self.has_streamed_tokens = False
-        self.streamed_chunks: list[str] = []
+        self.streamed_chunks = []
+        self._sending_new_conversation = self.conversation_id is None
+        self._cancel_title_polls()
         self.send_button.configure(state="disabled")
         self.delete_active_btn.configure(state="disabled", fg="#525866")
         self._set_status("●  Thinking...", ACCENT)
@@ -1263,10 +1182,37 @@ class DesktopApp:
             pass
         self.root.after(30, self._poll_events)
 
+    def _cancel_title_polls(self) -> None:
+        for after_id in self._title_poll_after_ids:
+            try:
+                self.root.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        self._title_poll_after_ids.clear()
+
+    def _schedule_title_refresh(self) -> None:
+        self._cancel_title_polls()
+        for delay_ms in (1500, 3500, 7000):
+            after_id = self.root.after(delay_ms, self._poll_generated_title)
+            self._title_poll_after_ids.append(after_id)
+
+    def _poll_generated_title(self) -> None:
+        if self._pending_title_conv_id and not self.busy:
+            self._refresh_conversations(select_latest=False)
+
     def _on_conversations_loaded(
         self, conversations: list[dict], select_latest: bool
     ) -> None:
         self.conversations = conversations
+        if self._pending_title_conv_id:
+            pending_conv = next(
+                (c for c in conversations if c["id"] == self._pending_title_conv_id),
+                None,
+            )
+            if pending_conv and pending_conv.get("title") != self._pending_provisional_title:
+                self._pending_title_conv_id = None
+                self._pending_provisional_title = None
+                self._cancel_title_polls()
         self._render_conversation_list()
         if select_latest:
             if self.conversations:
@@ -1295,6 +1241,10 @@ class DesktopApp:
         self._set_status("●  Ready", GREEN)
 
     def _on_conversation_deleted(self, deleted_id: str) -> None:
+        if self._pending_title_conv_id == deleted_id:
+            self._pending_title_conv_id = None
+            self._pending_provisional_title = None
+            self._cancel_title_polls()
         self.conversations = [c for c in self.conversations if c["id"] != deleted_id]
         if self.conversation_id == deleted_id:
             self.conversation_id = None
@@ -1314,6 +1264,9 @@ class DesktopApp:
             return
         self.conversation_id = conv_id
         self.conversation_title = title
+        if self._sending_new_conversation:
+            self._pending_title_conv_id = conv_id
+            self._pending_provisional_title = title
         now_iso = datetime.now(timezone.utc).isoformat()
         existing = next((c for c in self.conversations if c["id"] == conv_id), None)
         if existing:
@@ -1361,7 +1314,7 @@ class DesktopApp:
         self.conversation.configure(state="normal")
         if full_text:
             self.conversation.delete("stream_start", "stream_end")
-            render_markdown_into_text(self.conversation, full_text, "agent_text")
+            self.md_renderer.render(full_text, "agent_text")
         elif not error_message:
             self.conversation.delete("stream_start", "stream_end")
         if error_message:
@@ -1378,8 +1331,13 @@ class DesktopApp:
         else:
             self._set_status("●  Ready", GREEN)
 
+        was_new = self._sending_new_conversation
+        self._sending_new_conversation = False
+
         self._update_header()
         self._refresh_conversations(select_latest=False)
+        if not error_message and was_new and self._pending_title_conv_id:
+            self._schedule_title_refresh()
 
     def _set_status(self, text: str, color: str) -> None:
         self.status.configure(text=text, fg=color)
@@ -1394,6 +1352,7 @@ class DesktopApp:
         self.conversation.see(tk.END)
 
     def close(self) -> None:
+        self._cancel_title_polls()
         self.root.destroy()
 
 
