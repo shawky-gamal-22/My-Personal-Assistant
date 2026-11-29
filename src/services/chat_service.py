@@ -1,7 +1,11 @@
+import asyncio
 import json
+import logging
 from typing import AsyncGenerator
 from database.repositories import ConversationRepository, MessageRepository
 from mydigitaltwin.agent_twin import AgentTwin
+
+logger = logging.getLogger(__name__)
 
 
 class ChatService:
@@ -15,6 +19,19 @@ class ChatService:
         self.msg_repo = msg_repo
         self.agent_twin = agent_twin
 
+        self._background_tasks: set[asyncio.Task] = set()
+
+    async def _generate_and_update_title(
+        self, conversation_id: str, question: str, answer: str
+    ):
+        try:
+            new_title = await self.agent_twin.generate_title(question, answer)
+            if new_title:
+                await self.conv_repo.update_title(conversation_id, new_title)
+        except Exception as e:
+            # فشل توليد العنوان لا يجب أن يؤثر على استقرار التطبيق
+            logger.warning(f"Failed to auto-generate title for {conversation_id}: {e}")
+
     async def send_message_stream(
         self,
         user_id: str,
@@ -22,12 +39,14 @@ class ChatService:
         conversation_id: str | None = None,
         message_id: str | None = None,
     ) -> AsyncGenerator[str, None]:
-
         conversation = None
+        is_new_conversation = False
+
         if conversation_id:
             conversation = await self.conv_repo.get_by_id(conversation_id)
 
         if not conversation:
+            is_new_conversation = True
             conversation = await self.conv_repo.create(
                 user_id=user_id,
                 first_message=question,
@@ -37,7 +56,6 @@ class ChatService:
         conv_id = conversation["id"]
         thread_id = conversation["thread_id"]
 
-        # Send conversation data to the frontend immediately (very useful in the first message to retrieve the new conv_id)
         meta_payload = json.dumps(
             {
                 "type": "metadata",
@@ -48,7 +66,6 @@ class ChatService:
         )
         yield f"data: {meta_payload}\n\n"
 
-        # 2. Save the user message before running the Agent (to ensure it isn't lost if a failure occurs)
         await self.msg_repo.add(
             conversation_id=conv_id,
             role="user",
@@ -57,18 +74,15 @@ class ChatService:
         )
         await self.conv_repo.touch(conv_id)
 
-        # Run the Agent and aggregate the respnose
         full_response_chunks: list[str] = []
         try:
-            async for raw_sse in self.agent_twin.stream_ask(question, thread_id):
-                yield raw_sse
+            async for event in self.agent_twin.stream_ask(question, thread_id):
+                if event["type"] == "token":
+                    full_response_chunks.append(event["content"])
 
-                if raw_sse.startswith("data: "):
-                    data = json.loads(raw_sse.removeprefix("data: ").strip())
-                    if data.get("type") == "token" and data.get("content"):
-                        full_response_chunks.append(data["content"])
+                payload = json.dumps(event, ensure_ascii=False)
+                yield f"data: {payload}\n\n"
 
-            # save the assistant response
             full_answer = "".join(full_response_chunks)
             if full_answer:
                 await self.msg_repo.add(
@@ -77,6 +91,13 @@ class ChatService:
                     content=full_answer,
                 )
                 await self.conv_repo.touch(conv_id)
+
+                if is_new_conversation:
+                    task = asyncio.create_task(
+                        self._generate_and_update_title(conv_id, question, full_answer)
+                    )
+                    self._background_tasks.add(task)
+                    task.add_done_callback(self._background_tasks.discard)
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
