@@ -1,8 +1,9 @@
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing import List
 
 
 class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     CHAT_MODEL_NAME: str
     TEMPERATURE: float
@@ -13,9 +14,6 @@ class Settings(BaseSettings):
     LLM_TYPE: str
 
     DATABASE_PATH: str
-
-    class Config:
-        env_file = ".env"
 
 
 def get_settings() -> Settings:
