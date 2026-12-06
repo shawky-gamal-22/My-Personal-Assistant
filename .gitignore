@@ -9,3 +9,9 @@ wheels/
 # Virtual environments
 .venv
 .env
+
+src/notebooks/*
+
+# Gmail OAuth secrets & tokens
+src/mydigitaltwin/subagents/email_agent/tools/credentials.json
+src/mydigitaltwin/subagents/email_agent/tools/token.json
