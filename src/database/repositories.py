@@ -125,3 +125,77 @@ class MessageRepository:
         ) as cursor:
             rows = await cursor.fetchall()
             return [dict(row) for row in rows]
+
+
+# ========================================================================================================================
+
+
+class MemoryRepository:
+    def __init__(self, conn: aiosqlite.Connection):
+        self.conn = conn
+
+    async def add(
+        self,
+        user_id: str,
+        category: str,
+        content: str,
+        importance: int = 3,
+        source_conversation_id: str | None = None,
+    ) -> dict:
+        mem_id = str(uuid.uuid4())
+        await self.conn.execute(
+            """
+            INSERT INTO memories (id, user_id, category, content, importance, source_conversation_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (mem_id, user_id, category, content, importance, source_conversation_id),
+        )
+        await self.conn.commit()
+        return {
+            "id": mem_id,
+            "user_id": user_id,
+            "category": category,
+            "content": content,
+            "importance": importance,
+        }
+
+    async def update(
+        self,
+        memory_id: str,
+        user_id: str,
+        category: str,
+        content: str,
+        importance: int,
+    ) -> bool:
+        cursor = await self.conn.execute(
+            """
+            UPDATE memories
+            SET category = ?, content = ?, importance = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ? AND user_id = ?
+            """,
+            (category, content, importance, memory_id, user_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def delete(self, memory_id: str, user_id: str) -> bool:
+        cursor = await self.conn.execute(
+            "DELETE FROM memories WHERE id = ? AND user_id = ?",
+            (memory_id, user_id),
+        )
+        await self.conn.commit()
+        return cursor.rowcount > 0
+
+    async def get_top_memories(self, user_id: str, limit: int = 20) -> list[dict]:
+        async with self.conn.execute(
+            """
+            SELECT id, category, content, importance, updated_at
+            FROM memories
+            WHERE user_id = ?
+            ORDER BY importance DESC, updated_at DESC
+            LIMIT ?
+            """,
+            (user_id, limit),
+        ) as cursor:
+            rows = await cursor.fetchall()
+            return [dict(row) for row in rows]
