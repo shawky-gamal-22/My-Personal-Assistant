@@ -4,6 +4,7 @@ import logging
 from typing import AsyncGenerator
 from database.repositories import ConversationRepository, MessageRepository
 from mydigitaltwin.agent_twin import AgentTwin
+from services.memory_service import MemoryService
 
 logger = logging.getLogger(__name__)
 
@@ -14,12 +15,20 @@ class ChatService:
         conv_repo: ConversationRepository,
         msg_repo: MessageRepository,
         agent_twin: AgentTwin,
+        memory_service: MemoryService,
     ):
         self.conv_repo = conv_repo
         self.msg_repo = msg_repo
         self.agent_twin = agent_twin
-
+        self.memory_service = memory_service
         self._background_tasks: set[asyncio.Task] = set()
+
+    def _spawn_background_task(self, coro):
+        "Running a background task to prevent premature deletion by the Garbage Collector"
+
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     async def _generate_and_update_title(
         self, conversation_id: str, question: str, answer: str
@@ -29,7 +38,6 @@ class ChatService:
             if new_title:
                 await self.conv_repo.update_title(conversation_id, new_title)
         except Exception as e:
-            # فشل توليد العنوان لا يجب أن يؤثر على استقرار التطبيق
             logger.warning(f"Failed to auto-generate title for {conversation_id}: {e}")
 
     async def send_message_stream(
@@ -74,9 +82,15 @@ class ChatService:
         )
         await self.conv_repo.touch(conv_id)
 
+        formatted_memories = await self.memory_service.get_formatted_memories(user_id)
+
         full_response_chunks: list[str] = []
         try:
-            async for event in self.agent_twin.stream_ask(question, thread_id):
+            async for event in self.agent_twin.stream_ask(
+                question=question,
+                thread_id=thread_id,
+                memories=formatted_memories,
+            ):
                 if event["type"] == "token":
                     full_response_chunks.append(event["content"])
 
@@ -93,11 +107,18 @@ class ChatService:
                 await self.conv_repo.touch(conv_id)
 
                 if is_new_conversation:
-                    task = asyncio.create_task(
+                    self._spawn_background_task(
                         self._generate_and_update_title(conv_id, question, full_answer)
                     )
-                    self._background_tasks.add(task)
-                    task.add_done_callback(self._background_tasks.discard)
+
+                self._spawn_background_task(
+                    self.memory_service.extract_and_reconcile(
+                        user_id=user_id,
+                        user_message=question,
+                        assistant_message=full_answer,
+                        conversation_id=conv_id,
+                    )
+                )
 
             yield f"data: {json.dumps({'type': 'done'})}\n\n"
 
