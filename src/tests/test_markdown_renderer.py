@@ -86,40 +86,41 @@ def test_inline_markdown_tokenization():
     assert any(k == "text" and "\nnext" in v for k, v, _ in tokens)
 
 
-def test_markdown_renderer_embeds_tables_and_code_cards():
-    root = tk.Tk()
+def test_markdown_renderer_embeds_tables_and_code_cards(tk_root):
+    root = tk.Toplevel(tk_root)
     root.geometry("900x600")
     root.withdraw()
-    text = tk.Text(root, wrap="word")
-    text.pack(fill="both", expand=True)
-    renderer = MarkdownTextRenderer(text)
+    try:
+        text = tk.Text(root, wrap="word")
+        text.pack(fill="both", expand=True)
+        renderer = MarkdownTextRenderer(text)
 
-    sample = (
-        "## Roadmap\n\n"
-        "| Stage | Topics | Resources |\n"
-        "| --- | --- | --- |\n"
-        "| 1️⃣ **Foundations** | • Waveform<br>• Sampling | *DSP Guide* |\n\n"
-        "```python\nprint('ok')\n```\n\n"
-        "See [Guide](https://example.com) for details.\n"
-    )
-    renderer.render(sample)
-    root.update_idletasks()
+        sample = (
+            "## Roadmap\n\n"
+            "| Stage | Topics | Resources |\n"
+            "| --- | --- | --- |\n"
+            "| 1️⃣ **Foundations** | • Waveform<br>• Sampling | *DSP Guide* |\n\n"
+            "```python\nprint('ok')\n```\n\n"
+            "See [Guide](https://example.com) for details.\n"
+        )
+        renderer.render(sample)
+        root.update_idletasks()
 
-    tables = [w for w, kind in renderer._embedded_widgets if kind == "table"]
-    codes = [w for w, kind in renderer._embedded_widgets if kind == "code"]
-    assert len(tables) == 1 and isinstance(tables[0], MarkdownTable)
-    assert len(codes) == 1 and isinstance(codes[0], CodeBlockCard)
+        tables = [w for w, kind in renderer._embedded_widgets if kind == "table"]
+        codes = [w for w, kind in renderer._embedded_widgets if kind == "code"]
+        assert len(tables) == 1 and isinstance(tables[0], MarkdownTable)
+        assert len(codes) == 1 and isinstance(codes[0], CodeBlockCard)
 
-    # Check table cell content has <br> converted to newline and 1️⃣ normalized
-    cell_texts = [cell.get("1.0", "end-1c") for cell, _ in tables[0]._cell_widgets]
-    assert any("1. Foundations" in c for c in cell_texts)
-    assert any("• Waveform\n• Sampling" in c for c in cell_texts)
-    assert not any("<br>" in c for c in cell_texts)
+        # Check table cell content has <br> converted to newline and 1️⃣ normalized
+        cell_texts = [cell.get("1.0", "end-1c") for cell, _ in tables[0]._cell_widgets]
+        assert any("1. Foundations" in c for c in cell_texts)
+        assert any("• Waveform\n• Sampling" in c for c in cell_texts)
+        assert not any("<br>" in c for c in cell_texts)
 
-    # Check link text rendered cleanly
-    full_text = text.get("1.0", "end-1c")
-    assert "Roadmap" in full_text
-    assert "See Guide for details." in full_text
-
-    root.destroy()
+        # Check link text rendered cleanly
+        full_text = text.get("1.0", "end-1c")
+        assert "Roadmap" in full_text
+        assert "See Guide for details." in full_text
+    finally:
+        root.destroy()
 
