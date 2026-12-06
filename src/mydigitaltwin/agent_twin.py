@@ -1,4 +1,5 @@
 from mydigitaltwin.llm_factory import LLMFactory
+from mydigitaltwin.twin_tools import email_assistant_tool
 from langchain.agents import create_agent, AgentState
 from langchain.agents.middleware import ModelRequest, dynamic_prompt
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, RemoveMessage
@@ -12,21 +13,33 @@ import uuid
 
 class TwinAgentState(AgentState):
     summary: str = ""
+    memories: str = ""
 
 
 BASE_SYSTEM_PROMPT = (
     "You are MyDigitalTwin, a helpful personal AI assistant that can answer "
-    "questions and assist with tasks accurately and concisely."
+    "questions and assist with tasks accurately and concisely.\n\n"
+    "You have access to `email_assistant_tool` to delegate Gmail tasks (searching, "
+    "reading, summarizing, drafting, and sending emails). Always pass complete, "
+    "self-contained context in `task`, and never instruct sending an email unless "
+    "the user has explicitly confirmed the recipient, subject, and body."
 )
 
 
 @dynamic_prompt
 def build_dynamic_system_prompt(request: ModelRequest) -> str:
-    summary = request.state.get("summary", "").strip()
 
+    sections = [BASE_SYSTEM_PROMPT]
+
+    memories = request.state.get("memories", "").strip()
+    if memories:
+        sections.append(f"### Long-Term User Memories:\n{memories}")
+
+    summary = request.state.get("summary", "").strip()
     if summary:
-        return f"{BASE_SYSTEM_PROMPT}\n\n### Current Conversation Summary:\n{summary}"
-    return BASE_SYSTEM_PROMPT
+        sections.append(f"### Current Conversation Summary:\n{summary}")
+
+    return "\n\n".join(sections)
 
 
 class AgentTwin:
@@ -45,7 +58,7 @@ class AgentTwin:
         self.agent = create_agent(
             model=self.llm,
             state_schema=TwinAgentState,
-            tools=[],
+            tools=[email_assistant_tool],
             middleware=[build_dynamic_system_prompt],
             checkpointer=self.memory,
         )
@@ -82,7 +95,10 @@ class AgentTwin:
         return messages[:split_index], messages[split_index:]
 
     async def stream_ask(
-        self, question: str, thread_id: str
+        self,
+        question: str,
+        thread_id: str,
+        memories: str = "",
     ) -> AsyncGenerator[dict, None]:
         """
         Yields structured events (token, tool_start) without SSE formatting.
@@ -90,20 +106,36 @@ class AgentTwin:
         config = {"configurable": {"thread_id": thread_id}}
         await self._summarize_if_needed(config)
 
-        message = {"messages": [{"role": "user", "content": question}]}
+        inputs = {
+            "messages": [{"role": "user", "content": question}],
+            "memories": memories,
+        }
 
         async for event in self.agent.astream_events(
-            message, config=config, version="v2"
+            inputs, config=config, version="v2"
         ):
             kind = event["event"]
 
             if kind == "on_chat_model_stream":
+                meta = event.get("metadata", {})
+                tags = event.get("tags") or []
+                checkpoint_ns = meta.get("langgraph_checkpoint_ns", "")
+                if (
+                    "subagent" in tags
+                    or meta.get("is_subagent")
+                    or "|" in checkpoint_ns
+                    or checkpoint_ns.startswith("tools:")
+                ):
+                    continue
                 chunk = event["data"]["chunk"]
                 if isinstance(chunk.content, str) and chunk.content:
                     yield {"type": "token", "content": chunk.content}
 
             elif kind == "on_tool_start":
                 yield {"type": "tool_start", "tool": event["name"]}
+
+            elif kind == "on_tool_end":
+                yield {"type": "tool_end", "tool": event["name"]}
 
     async def delete_checkpoints(self, thread_id: str) -> bool:
         return await self.delete_session(thread_id)
