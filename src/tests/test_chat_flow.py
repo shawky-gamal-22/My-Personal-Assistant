@@ -10,9 +10,15 @@ from main import app
 from services.chat_service import ChatService
 
 
-class FakeAgentTwin:
-    """بديل خفيف وسريع لـ AsyncAgentTwin لاختبار تدفق البيانات والداتابيز بدون استدعاء LLM خارجي"""
+class DummyMemoryService:
+    async def get_formatted_memories(self, user_id: str, limit: int = 15) -> str:
+        return ""
 
+    async def extract_and_reconcile(self, **kwargs):
+        pass
+
+
+class FakeAgentTwin:
     def __init__(self, conn: aiosqlite.Connection):
         self.conn = conn
         self.deleted_threads: list[str] = []
@@ -24,9 +30,8 @@ class FakeAgentTwin:
         await self.conn.commit()
 
     async def stream_ask(
-        self, question: str, thread_id: str
+        self, question: str, thread_id: str, memories: str = ""
     ) -> AsyncGenerator[dict, None]:
-        # محاكاة كتابة LangGraph لـ Checkpoint في SQLite
         await self._ensure_mock_checkpoint_table()
         await self.conn.execute(
             "INSERT INTO checkpoints (thread_id, checkpoint_id) VALUES (?, ?)",
@@ -50,7 +55,6 @@ class FakeAgentTwin:
 
 
 async def build_test_app(db_path: str):
-    """تهيئة التطبيق على مسار قاعدة بيانات مؤقتة لمحاكاة تشغيل السيرفر"""
     app_db = AppDatabase()
     app_db.db_path = db_path
     await app_db.connect()
@@ -64,6 +68,7 @@ async def build_test_app(db_path: str):
         conv_repo=conv_repo,
         msg_repo=msg_repo,
         agent_twin=fake_agent,
+        memory_service=DummyMemoryService(),
     )
     return app_db, lg_conn, fake_agent
 
