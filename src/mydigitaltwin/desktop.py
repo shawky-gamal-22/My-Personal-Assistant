@@ -17,6 +17,7 @@ import uuid
 import uvicorn
 
 from mydigitaltwin.markdown_renderer import MarkdownTextRenderer
+from mydigitaltwin.memory_panel import MemoryPanel
 
 
 USER_ID = "desktop"
@@ -159,6 +160,54 @@ class ApiClient:
 
     def delete_conversation(self, conversation_id: str) -> dict:
         return self.request_json(f"/conversations/{conversation_id}", method="DELETE")
+
+    def list_memories(self, user_id: str = USER_ID) -> list[dict]:
+        data = self.request_json(f"/memories/user/{user_id}")
+        return data.get("memories", [])
+
+    def create_memory(
+        self,
+        category: str,
+        content: str,
+        importance: int = 3,
+        user_id: str = USER_ID,
+    ) -> dict:
+        data = self.request_json(
+            f"/memories/user/{user_id}",
+            method="POST",
+            data={
+                "category": category,
+                "content": content,
+                "importance": importance,
+            },
+        )
+        return data.get("memory", {})
+
+    def update_memory(
+        self,
+        memory_id: str,
+        category: str,
+        content: str,
+        importance: int,
+        user_id: str = USER_ID,
+    ) -> dict:
+        return self.request_json(
+            f"/memories/{memory_id}/user/{user_id}",
+            method="PUT",
+            data={
+                "category": category,
+                "content": content,
+                "importance": importance,
+            },
+        )
+
+    def delete_memory(self, memory_id: str, user_id: str = USER_ID) -> dict:
+        return self.request_json(
+            f"/memories/{memory_id}/user/{user_id}", method="DELETE"
+        )
+
+    def get_capabilities(self) -> dict:
+        return self.request_json("/system/capabilities")
 
     def stream_chat(
         self,
@@ -337,6 +386,11 @@ class DesktopApp:
         self.conversation_id: str | None = None
         self.conversation_title: str = "New conversation"
         self.conversations: list[dict] = []
+        self.memories: list[dict] = []
+        self._memory_panel_visible = False
+        self._memory_snapshot: tuple[tuple[str, str, str, int], ...] = ()
+        self._memory_highlight_after_id: str | None = None
+        self._memory_request_seq = 0
         self.busy = False
         self.showing_welcome = False
         self.has_streamed_tokens = False
@@ -351,8 +405,8 @@ class DesktopApp:
         self._input_has_placeholder = True
 
         self.root.title("MyDigitalTwin")
-        self.root.geometry("1220x780")
-        self.root.minsize(920, 620)
+        self.root.geometry("1260x780")
+        self.root.minsize(960, 620)
         self.root.configure(bg=BACKGROUND)
         self.root.protocol("WM_DELETE_WINDOW", self.close)
 
@@ -360,6 +414,8 @@ class DesktopApp:
         self._build_layout()
         self._bind_shortcuts()
         self._refresh_conversations(select_latest=True)
+        self._refresh_memories(notify_on_change=False)
+        self._refresh_capabilities()
         self._poll_events()
 
     def _style(self) -> None:
@@ -378,6 +434,7 @@ class DesktopApp:
     def _build_layout(self) -> None:
         self._build_sidebar()
         self._build_main_area()
+        self._build_memory_panel()
 
     def _build_sidebar(self) -> None:
         self.sidebar = tk.Frame(self.root, bg=SIDEBAR, width=280)
@@ -520,20 +577,45 @@ class DesktopApp:
         profile = tk.Frame(self.sidebar, bg=SIDEBAR)
         profile.pack(fill="x", padx=16, pady=14)
         tk.Frame(profile, bg=BORDER, height=1).pack(fill="x", pady=(0, 12))
+
+        cap_row = tk.Frame(profile, bg=SIDEBAR)
+        cap_row.pack(fill="x", pady=(0, 6))
+        self.gmail_status_label = tk.Label(
+            cap_row,
+            text="○  Gmail checking...",
+            fg=MUTED,
+            bg=SIDEBAR,
+            font=("Segoe UI", 8),
+            anchor="w",
+        )
+        self.gmail_status_label.pack(side="left")
+
+        user_row = tk.Frame(profile, bg=SIDEBAR)
+        user_row.pack(fill="x")
         tk.Label(
-            profile,
+            user_row,
             text="●",
             fg=GREEN,
             bg=SIDEBAR,
             font=("Segoe UI", 10),
         ).pack(side="left")
         tk.Label(
-            profile,
-            text=f"  Local workspace · {USER_ID}",
+            user_row,
+            text=f"  {USER_ID}",
             fg=TEXT_SECONDARY,
             bg=SIDEBAR,
             font=("Segoe UI", 9),
         ).pack(side="left")
+        self.sidebar_memory_label = tk.Label(
+            user_row,
+            text="0 memories",
+            fg=ACCENT,
+            bg=SIDEBAR,
+            font=("Segoe UI Semibold", 8),
+            cursor="hand2",
+        )
+        self.sidebar_memory_label.pack(side="right")
+        self.sidebar_memory_label.bind("<Button-1>", lambda _e: self._toggle_memory_panel())
 
         tk.Frame(self.root, bg=BORDER, width=1).pack(side="left", fill="y")
 
@@ -578,7 +660,24 @@ class DesktopApp:
             padx=12,
             pady=5,
         )
-        self.status.pack(side="left", padx=(0, 10))
+        self.status.pack(side="left", padx=(0, 8))
+
+        self.memory_toggle_btn = tk.Button(
+            header_actions,
+            text="Memories (0)",
+            command=self._toggle_memory_panel,
+            bg=PANEL,
+            fg=TEXT_SECONDARY,
+            activebackground=PANEL_HOVER,
+            activeforeground=TEXT,
+            relief="flat",
+            borderwidth=0,
+            padx=12,
+            pady=5,
+            font=("Segoe UI", 9),
+            cursor="hand2",
+        )
+        self.memory_toggle_btn.pack(side="left", padx=(0, 8))
 
         self.delete_active_btn = tk.Button(
             header_actions,
@@ -636,9 +735,9 @@ class DesktopApp:
         self.quick_prompts = tk.Frame(content, bg=BACKGROUND)
         self.quick_prompts.pack(side="bottom", fill="x", padx=32, pady=(0, 12))
         for prompt in (
-            "Help me think through an idea",
-            "Explain something simply",
-            "Summarize what we discussed before",
+            "Check my latest unread emails",
+            "What do you remember about me?",
+            "Help me plan my current project",
         ):
             button = tk.Button(
                 self.quick_prompts,
@@ -705,13 +804,24 @@ class DesktopApp:
 
         self.footer = tk.Label(
             content,
-            text="Enter to send  ·  Shift+Enter for new line  ·  Ctrl+N new chat  ·  Ctrl+F search",
+            text="Enter to send  ·  Shift+Enter new line  ·  Ctrl+N new chat  ·  Ctrl+M memories  ·  Ctrl+F search",
             fg="#6f7787",
             bg=BACKGROUND,
             font=("Segoe UI", 8),
         )
         self.footer.pack(side="bottom", pady=(0, 10))
         chat_frame.pack(side="top", fill="both", expand=True, padx=18)
+
+    def _build_memory_panel(self) -> None:
+        self.memory_divider = tk.Frame(self.root, bg=BORDER, width=1)
+        self.memory_panel = MemoryPanel(
+            self.root,
+            format_time_fn=format_relative_time,
+            on_close=self._toggle_memory_panel,
+            on_refresh=lambda: self._refresh_memories(notify_on_change=False),
+            on_save_memory=self._save_memory,
+            on_delete_memory=self._confirm_delete_memory,
+        )
 
     def _configure_chat_tags(self) -> None:
         self.conversation.tag_configure(
@@ -800,6 +910,7 @@ class DesktopApp:
     def _bind_shortcuts(self) -> None:
         self.root.bind("<Control-n>", lambda _e: self._start_new_conversation())
         self.root.bind("<Control-f>", lambda _e: self._focus_search())
+        self.root.bind("<Control-m>", lambda _e: self._toggle_memory_panel())
 
     def _on_sidebar_wheel(self, event) -> None:
         widget = self.root.winfo_containing(event.x_root, event.y_root)
@@ -929,8 +1040,136 @@ class DesktopApp:
             )
         else:
             self.header_title.configure(text="New conversation")
-            self.header_subtitle.configure(text="Agent Twin · Ready for a new topic")
+            mem_count = len(self.memories)
+            if mem_count:
+                noun = "memory" if mem_count == 1 else "memories"
+                self.header_subtitle.configure(
+                    text=f"Agent Twin · {mem_count} long-term {noun} active"
+                )
+            else:
+                self.header_subtitle.configure(
+                    text="Agent Twin · Ready for a new topic"
+                )
             self.delete_active_btn.configure(state="disabled", fg="#525866")
+
+    def _toggle_memory_panel(self) -> None:
+        if self._memory_panel_visible:
+            self.memory_panel.pack_forget()
+            self.memory_divider.pack_forget()
+            self._memory_panel_visible = False
+        else:
+            self.memory_divider.pack(side="left", fill="y")
+            self.memory_panel.pack(side="left", fill="y")
+            self._memory_panel_visible = True
+            self._refresh_memories(notify_on_change=False)
+        self._update_memory_button_style()
+
+    def _update_memory_button_style(self, highlighted: bool = False) -> None:
+        count = len(self.memories)
+        noun = "memory" if count == 1 else "memories"
+        self.sidebar_memory_label.configure(text=f"{count} {noun}")
+        if highlighted:
+            self.memory_toggle_btn.configure(
+                text=f"●  Memory updated ({count})",
+                bg=ACCENT_SOFT,
+                fg=GREEN,
+            )
+        elif self._memory_panel_visible:
+            self.memory_toggle_btn.configure(
+                text=f"Memories ({count})",
+                bg=ACCENT_SOFT,
+                fg="#c8c4ff",
+            )
+        else:
+            self.memory_toggle_btn.configure(
+                text=f"Memories ({count})",
+                bg=PANEL,
+                fg=TEXT_SECONDARY,
+            )
+
+    def _refresh_capabilities(self) -> None:
+        def worker() -> None:
+            try:
+                caps = self.api.get_capabilities()
+                self.events.put(("capabilities_loaded", caps))
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    @staticmethod
+    def _format_tool_labels(tool_name: str) -> tuple[str, str]:
+        lowered = tool_name.lower()
+        if "search" in lowered and "gmail" in lowered:
+            return "●  Searching Gmail...", "Searching Gmail messages..."
+        if ("getmessage" in lowered or "getthread" in lowered or "get_message" in lowered or "get_thread" in lowered) and "gmail" in lowered:
+            return "●  Reading email...", "Reading email contents..."
+        if "draft" in lowered and "gmail" in lowered:
+            return "●  Creating draft...", "Creating Gmail draft..."
+        if "send" in lowered and "gmail" in lowered:
+            return "●  Sending email...", "Sending email..."
+        if tool_name == "email_assistant_tool" or "gmail" in lowered:
+            return "●  Checking Gmail...", "Working with Gmail assistant..."
+        pretty = tool_name.replace("_", " ").strip().title() or "Tool"
+        return f"●  Using {pretty}...", f"Running {pretty}..."
+
+    def _refresh_memories(self, notify_on_change: bool = False) -> None:
+        self._memory_request_seq += 1
+        seq = self._memory_request_seq
+
+        def worker() -> None:
+            try:
+                memories = self.api.list_memories(USER_ID)
+                self.events.put(("memories_loaded", (seq, memories, notify_on_change)))
+            except Exception as error:
+                self.events.put(("error", str(error)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _save_memory(
+        self,
+        memory_id: str | None,
+        category: str,
+        content: str,
+        importance: int,
+    ) -> None:
+        self._memory_request_seq += 1
+        self._set_status("●  Saving memory...", ACCENT)
+
+        def worker() -> None:
+            try:
+                if memory_id:
+                    self.api.update_memory(memory_id, category, content, importance, USER_ID)
+                else:
+                    self.api.create_memory(category, content, importance, USER_ID)
+                self.events.put(("memory_saved", None))
+            except Exception as error:
+                self.events.put(("error", str(error)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _confirm_delete_memory(self, memory: dict) -> None:
+        short_content = truncate_text(memory.get("content", ""), 60)
+        confirmed = messagebox.askyesno(
+            "Delete memory",
+            f'Forget this long-term memory?\n\n"{short_content}"',
+            parent=self.root,
+        )
+        if not confirmed:
+            return
+
+        mem_id = memory["id"]
+        self._memory_request_seq += 1
+        self._set_status("●  Deleting memory...", WARNING)
+
+        def worker() -> None:
+            try:
+                self.api.delete_memory(mem_id, USER_ID)
+                self.events.put(("memory_deleted", mem_id))
+            except Exception as error:
+                self.events.put(("error", str(error)))
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _start_new_conversation(self) -> None:
         if self.busy:
@@ -1149,6 +1388,8 @@ class DesktopApp:
                 self.events.put(("token", content))
         elif event_type == "tool_start":
             self.events.put(("tool_start", event.get("tool", "tool")))
+        elif event_type == "tool_end":
+            self.events.put(("tool_end", event.get("tool", "tool")))
         elif event_type == "error":
             self.events.put(("stream_error", event.get("message", "Unknown error")))
 
@@ -1164,12 +1405,35 @@ class DesktopApp:
                     self._on_history_loaded(seq, data)
                 elif kind == "conversation_deleted":
                     self._on_conversation_deleted(str(value))
+                elif kind == "memories_loaded":
+                    seq, memories, notify_on_change = value
+                    self._on_memories_loaded(seq, memories, notify_on_change)
+                elif kind == "memory_saved":
+                    self._set_status("●  Ready", GREEN)
+                    self._refresh_memories(notify_on_change=True)
+                elif kind == "memory_deleted":
+                    self._on_memory_deleted(str(value))
+                elif kind == "capabilities_loaded":
+                    gmail_ok = bool(value.get("gmail_configured"))
+                    if gmail_ok:
+                        self.gmail_status_label.configure(
+                            text="●  Gmail connected", fg=GREEN
+                        )
+                    else:
+                        self.gmail_status_label.configure(
+                            text="○  Gmail not configured", fg=MUTED
+                        )
                 elif kind == "metadata":
                     self._on_stream_metadata(value)
                 elif kind == "tool_start":
-                    self._set_status(f"●  Using {value}...", WARNING)
+                    status_label, thinking_label = self._format_tool_labels(str(value))
+                    self._set_status(status_label, WARNING)
                     if not self.has_streamed_tokens:
-                        self._replace_stream_range(f"Running {value}...", "thinking")
+                        self._replace_stream_range(thinking_label, "thinking")
+                elif kind == "tool_end":
+                    if not self.has_streamed_tokens:
+                        self._set_status("●  Preparing reply...", ACCENT)
+                        self._replace_stream_range("Preparing response...", "thinking")
                 elif kind == "token":
                     self._on_stream_token(str(value))
                 elif kind == "stream_end":
@@ -1190,15 +1454,74 @@ class DesktopApp:
                 pass
         self._title_poll_after_ids.clear()
 
-    def _schedule_title_refresh(self) -> None:
+    def _schedule_post_turn_refresh(self, check_title: bool) -> None:
         self._cancel_title_polls()
         for delay_ms in (1500, 3500, 7000):
-            after_id = self.root.after(delay_ms, self._poll_generated_title)
+            after_id = self.root.after(
+                delay_ms, lambda ct=check_title: self._poll_post_turn_updates(ct)
+            )
             self._title_poll_after_ids.append(after_id)
+
+    def _poll_post_turn_updates(self, check_title: bool) -> None:
+        if self.busy:
+            return
+        if check_title and self._pending_title_conv_id:
+            self._refresh_conversations(select_latest=False)
+        self._refresh_memories(notify_on_change=True)
 
     def _poll_generated_title(self) -> None:
         if self._pending_title_conv_id and not self.busy:
             self._refresh_conversations(select_latest=False)
+
+    def _on_memories_loaded(
+        self, seq: int, memories: list[dict], notify_on_change: bool
+    ) -> None:
+        if seq < self._memory_request_seq:
+            return
+        snapshot = tuple(
+            (
+                m.get("id", ""),
+                m.get("category", ""),
+                m.get("content", ""),
+                int(m.get("importance", 3)),
+            )
+            for m in memories
+        )
+        changed = bool(self._memory_snapshot != snapshot)
+        self.memories = memories
+        self._memory_snapshot = snapshot
+        self.memory_panel.set_memories(memories)
+        self._update_header()
+
+        if notify_on_change and changed:
+            self._update_memory_button_style(highlighted=True)
+            if self._memory_highlight_after_id:
+                try:
+                    self.root.after_cancel(self._memory_highlight_after_id)
+                except tk.TclError:
+                    pass
+            self._memory_highlight_after_id = self.root.after(
+                3500, lambda: self._update_memory_button_style(highlighted=False)
+            )
+        else:
+            self._update_memory_button_style(highlighted=False)
+
+    def _on_memory_deleted(self, deleted_id: str) -> None:
+        self._memory_request_seq += 1
+        self.memories = [m for m in self.memories if m.get("id") != deleted_id]
+        self._memory_snapshot = tuple(
+            (
+                m.get("id", ""),
+                m.get("category", ""),
+                m.get("content", ""),
+                int(m.get("importance", 3)),
+            )
+            for m in self.memories
+        )
+        self.memory_panel.set_memories(self.memories)
+        self._update_memory_button_style(highlighted=False)
+        self._update_header()
+        self._set_status("●  Ready", GREEN)
 
     def _on_conversations_loaded(
         self, conversations: list[dict], select_latest: bool
@@ -1212,7 +1535,6 @@ class DesktopApp:
             if pending_conv and pending_conv.get("title") != self._pending_provisional_title:
                 self._pending_title_conv_id = None
                 self._pending_provisional_title = None
-                self._cancel_title_polls()
         self._render_conversation_list()
         if select_latest:
             if self.conversations:
@@ -1336,8 +1658,11 @@ class DesktopApp:
 
         self._update_header()
         self._refresh_conversations(select_latest=False)
-        if not error_message and was_new and self._pending_title_conv_id:
-            self._schedule_title_refresh()
+        if not error_message:
+            self._refresh_memories(notify_on_change=True)
+            self._schedule_post_turn_refresh(
+                check_title=bool(was_new and self._pending_title_conv_id)
+            )
 
     def _set_status(self, text: str, color: str) -> None:
         self.status.configure(text=text, fg=color)
@@ -1353,6 +1678,11 @@ class DesktopApp:
 
     def close(self) -> None:
         self._cancel_title_polls()
+        if self._memory_highlight_after_id:
+            try:
+                self.root.after_cancel(self._memory_highlight_after_id)
+            except tk.TclError:
+                pass
         self.root.destroy()
 
 
