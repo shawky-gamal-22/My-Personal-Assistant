@@ -15,6 +15,10 @@ class Settings(BaseSettings):
 
     DATABASE_PATH: str
 
+    CHAT_LOCAL_MODEL_NAME: str = ""
+    OPENAI_BASE_URL: str = "http://localhost:1234/v1"
+    OPENAI_API_KEY: str = "lm-studio"
+
 
 def get_settings() -> Settings:
     return Settings()
