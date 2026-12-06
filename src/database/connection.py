@@ -36,10 +36,28 @@ class AppDatabase:
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             );
 
+
+            CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                category TEXT NOT NULL CHECK(category IN ('profile', 'preference', 'project', 'constraint')),
+                content TEXT NOT NULL,
+                importance INTEGER NOT NULL DEFAULT 3 CHECK(importance BETWEEN 1 AND 5),
+                source_conversation_id TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (source_conversation_id) REFERENCES conversations(id) ON DELETE SET NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_memories_user_rank 
+                ON memories(user_id, importance DESC, updated_at DESC);
+
             CREATE INDEX IF NOT EXISTS idx_conversations_user_updated 
                 ON conversations(user_id, updated_at DESC);
             CREATE INDEX IF NOT EXISTS idx_messages_conversation_created 
                 ON messages(conversation_id, created_at ASC);
+
+            
         """)
         await self.conn.commit()
 
